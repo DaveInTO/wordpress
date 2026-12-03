@@ -54,15 +54,23 @@ export function useSubmitForm(endpoint = '/wp-json/contact/v1/send') {
         }
       }
 
+      // Never let a non-JSON response (PHP notice, proxy page) turn a received inquiry into an error
+      const parseBody = () => {
+        try {
+          return JSON.parse(xhr.responseText)
+        } catch {
+          return null
+        }
+      }
+
       xhr.onload = () => {
         loading.value = false
         if (xhr.status >= 200 && xhr.status < 300) {
           success.value = true
-          resolve(JSON.parse(xhr.responseText))
+          resolve(parseBody() ?? {})
         } else {
-          error.value = JSON.parse(xhr.responseText)?.message || 'Submission failed'
-	  reject(new Error(error.value ?? 'Unknown error'))
-
+          error.value = parseBody()?.message || 'Submission failed. Please try again or call us at 416-532-5250.'
+          reject(new Error(error.value ?? 'Unknown error'))
         }
       }
 

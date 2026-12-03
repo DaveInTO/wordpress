@@ -137,7 +137,7 @@ function yummy_contact_handle_form($request) {
 		$decoded = json_decode(is_string($params['_labels']) ? $params['_labels'] : '', true);
 		if (is_array($decoded)) {
 			foreach ($decoded as $k => $v) {
-				$labels[sanitize_key($k)] = sanitize_text_field((string) $v);
+				$labels[preg_replace('/[^A-Za-z0-9_\-]/', '', (string) $k)] = sanitize_text_field((string) $v);
 			}
 		}
 		unset($params['_labels']);
@@ -155,6 +155,18 @@ function yummy_contact_handle_form($request) {
 	foreach ($params as $k => $v) {
 		$clean[$k] = $sanitize_deep($v);
 	}
+
+	// Duplicate guard: the same submission arriving again within a couple of minutes
+	// (double click, retry after a slow response) is acknowledged but not re-sent.
+	$file_sig = [];
+	foreach ($_FILES as $f) {
+		$file_sig[] = [$f['name'] ?? '', $f['size'] ?? 0];
+	}
+	$dedupe_key = 'yummy_contact_' . md5(wp_json_encode([$clean, $file_sig]));
+	if (get_transient($dedupe_key)) {
+		return rest_ensure_response(['success' => true, 'duplicate' => true]);
+	}
+
 	$attachments = [];
 if (!empty($_FILES)) {
     foreach ($_FILES as $file) {
@@ -216,12 +228,20 @@ if (!empty($_FILES)) {
 	    <table style="width:100%; border-collapse: collapse;">
 ';
 
+	// Flag tour requests so the team knows to follow up with available dates
+	if (isset($clean['tourTasting']) && is_string($clean['tourTasting']) && stripos($clean['tourTasting'], 'Yes') === 0) {
+		$body .= '<tr><td colspan="2" style="padding:14px; background:#fff3b0; border:2px solid #f5b800; text-align:center; color:#7a4b00;">'
+			. '<div style="font-size:18px; font-weight:bold;">&#9733; Tour and tasting requested</div>'
+			. '<div style="font-size:13px; margin-top:4px;">Please follow up with available dates.</div>'
+			. '</td></tr>';
+	}
+
 	foreach ($clean as $key => $value) {
 		if ($key === 'subject') continue; // Already used as email subject
 		if ($key === 'email') {$email = $value;} 
 		if ($key === 'formType') {$formType = $value;continue;} 
-		$body .= '<tr>';
 		if ($value === '' || $value === []) continue; // skip fields the user left blank
+		$body .= '<tr>';
 		$body .= '<td style="padding:8px; font-weight:bold; border:1px solid #eee; background:#f9f9f9;">' . esc_html($labels[$key] ?? $key) . '</td>';
 		$body .= '<td style="padding:8px; border:1px solid #eee;">' . esc_html(is_array($value) ? implode(', ', $value) : $value) . '</td>';
 		$body .= '</tr>';
@@ -241,21 +261,41 @@ if (!empty($_FILES)) {
 
 	$headers = ['Content-Type: text/html; charset=UTF-8'];
 
-	// Send email first
-
-	// Send email first
-	wp_mail($admin_email, $subject, $body, $headers, $attachments);
+	// The email is what matters: if it can't be sent, tell the visitor so they can retry.
+	$sent = wp_mail($admin_email, $subject, $body, $headers, $attachments);
+	// Internal copy; its failure must never affect the visitor.
 	wp_mail('daveminogue@yahoo.com', $subject, $body, $headers, $attachments);
 
+	foreach ($attachments as $tmp) {
+		if (is_string($tmp) && file_exists($tmp)) {
+			@unlink($tmp);
+		}
+	}
 
-	yummy_send_web_push(
-		"{$formType} Form Submission from {$email}",
-		'A new contact form submission was received',
-		admin_url('admin.php')
-	);
-	// SNS Topic
-	$topicArn = 'arn:aws:sns:us-east-1:141341305899:ContactUS';
-	$result = null;
+	if (!$sent) {
+		error_log('Yummy contact: wp_mail failed for ' . $formType . ' submission from ' . $email);
+		return new WP_Error(
+			'mail_error',
+			'Sorry, we could not send your inquiry. Please try again or call us at 416-532-5250.',
+			['status' => 500]
+		);
+	}
+
+	// Stop an immediate re-submit of the same form from sending a second copy
+	set_transient($dedupe_key, 1, 2 * MINUTE_IN_SECONDS);
+
+	// Everything below is a best-effort extra notification. The inquiry has already been
+	// received, so a push or SMS failure is logged and never shown to the visitor.
+	try {
+		yummy_send_web_push(
+			"{$formType} Form Submission from {$email}",
+			'A new contact form submission was received',
+			admin_url('admin.php')
+		);
+	} catch (\Throwable $e) {
+		error_log('Yummy contact: web push failed: ' . $e->getMessage());
+	}
+
 	try {
 		$sns = new Aws\Sns\SnsClient([
 			'version' => 'latest',
@@ -271,32 +311,15 @@ if (!empty($_FILES)) {
 				'DefaultSMSType' => 'Transactional'
 			]
 		]);
-		// Build message
-		$message = json_encode([
-			'data'      => $clean,
-			'timestamp' => current_time('mysql'),
-			'email'     => $admin_email,
-			'phone'     => $admin_phone,
-		], JSON_PRETTY_PRINT);
-
-		// Publish to SNS
-		$result = $sns->publish([
-			'PhoneNumber' => "+".$admin_phone,
+		$sns->publish([
+			'PhoneNumber' => "+" . $admin_phone,
 			'Message'  => "{$formType} Form Submission from {$email}",
 		]);
-
 	} catch (\Throwable $e) {
-		// Convert any PHP Error to Exception for PHP 8
-		if (!$e instanceof \Exception) {
-			$e = new \Exception($e->getMessage(), $e->getCode(), null);
-		}
-		return new WP_Error('sns_error', $e->getMessage(), ['status' => 500]);
-	}
-	catch (AwsException $e) {
-		echo "Error sending SMS: " . $e->getMessage() . "\n";
+		error_log('Yummy contact: SNS SMS failed: ' . $e->getMessage());
 	}
 
-	return rest_ensure_response(['success' => true,'status'=>$result->toArray()]);
+	return rest_ensure_response(['success' => true]);
 }
 /**
  * Admin Settings

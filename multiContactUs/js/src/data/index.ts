@@ -45,8 +45,7 @@ export const forms: Record<string, FormDefinition> = {
 	schools: {
 		title: 'Childcare & Schools Inquiry',
 		submitLabel: 'REQUEST INFORMATION & PRICING',
-		successMessage:
-			'Thank you for contacting Yummy Catering. A member of our team will be in touch shortly to discuss your catering needs.',
+		successMessage: 'Thank you! We’ve received your inquiry and will be in touch.',
 		fields: [
 			{ name: 'sectionContact', label: 'Contact Information', fieldtype: 'section' },
 			{
@@ -87,6 +86,14 @@ export const forms: Record<string, FormDefinition> = {
 				placeholder: '(555) 123-4567',
 				fieldtype: 'tel',
 				autocomplete: 'tel',
+			},
+			{
+				name: 'centreAddress',
+				label: 'Centre Street Address',
+				required: true,
+				placeholder: '123 Main Street',
+				fieldtype: 'text',
+				autocomplete: 'street-address',
 			},
 			{
 				name: 'city',
@@ -186,6 +193,23 @@ export const forms: Record<string, FormDefinition> = {
 					{ label: 'Phone', value: 'phone' },
 					{ label: 'Schedule a Site Visit at Your Centre / Location', value: 'site-visit' },
 					{ label: 'Schedule a Site Visit and Tour at Our Yummy Catering Food Plant', value: 'plant-tour' },
+				],
+			},
+
+			{
+				name: 'sectionTour',
+				label: 'Visit Our Kitchen for a Tour and Tasting',
+				fieldtype: 'section',
+				description:
+					'We’d love to welcome you to Yummy Catering at 25 Sheffield Street in North York. Come meet our team, see how we prepare meals for children, and taste a few dishes from our menu.\n\nWould you like us to contact you to arrange a visit?',
+			},
+			{
+				name: 'tourTasting',
+				label: 'Tour and Tasting',
+				fieldtype: 'radio',
+				options: [
+					{ label: 'Yes, please contact me to arrange a tour and tasting.', value: 'yes' },
+					{ label: 'Not at this time.', value: 'no' },
 				],
 			},
 

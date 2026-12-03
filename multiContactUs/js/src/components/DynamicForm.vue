@@ -129,6 +129,7 @@ const serialize = () => {
 }
 
 const handleSubmit = async () => {
+	if (loading.value) return // ignore double clicks while a submission is in flight
 	if (!validate()) {
 		window.scrollTo({ top: 0, behavior: 'smooth' })
 		return
@@ -182,12 +183,14 @@ const onFileChange = (event: Event, fieldName: string, multiple?: boolean) => {
 
 		<template v-for="field in visibleFields" :key="field.name">
 			<!-- Section heading -->
-			<h3
-					v-if="field.fieldtype === 'section'"
-					class="yc:text-sm yc:font-bold yc:uppercase yc:tracking-wide yc:text-red-600 yc:pt-6 yc:pb-1 yc:border-b yc:border-slate-200"
-					>
-					{{ field.label }}
-			</h3>
+			<div v-if="field.fieldtype === 'section'">
+				<h3
+						class="yc:text-sm yc:font-bold yc:uppercase yc:tracking-wide yc:text-red-600 yc:pt-6 yc:pb-1 yc:border-b yc:border-slate-200"
+						>
+						{{ field.label }}
+				</h3>
+				<p v-if="field.description" class="yc:mt-3 yc:text-slate-700 yc:whitespace-pre-line">{{ field.description }}</p>
+			</div>
 
 			<div v-else class="yc:space-y-1">
 				<Label
