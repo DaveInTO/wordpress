@@ -204,6 +204,27 @@ function yummy_send_web_push($title, $body, $url = '') {
 	}
 }
 
+/**
+ * Developer test mode: a submission with this text in any field is emailed only to the developer
+ * (yummy_contact_alert_email) with "[TEST]" in the subject, and skips the copy, push and SMS, so the
+ * client's inbox and phone are not disturbed. Override with the YUMMY_TEST_TOKEN constant or the
+ * yummy_contact_test_token option; an empty value turns test mode off.
+ */
+function yummy_contact_test_token() {
+	if (defined('YUMMY_TEST_TOKEN')) return (string) YUMMY_TEST_TOKEN;
+	return (string) get_option('yummy_contact_test_token', '#dave-test');
+}
+
+function yummy_contact_contains_token($value, $token) {
+	if (is_array($value)) {
+		foreach ($value as $v) {
+			if (yummy_contact_contains_token($v, $token)) return true;
+		}
+		return false;
+	}
+	return is_string($value) && stripos($value, $token) !== false;
+}
+
 /** Failure alerts go to the developer, not the client's inbox. Empty = no alert email (log only). */
 function yummy_contact_alert_email() {
 	return get_option('yummy_contact_alert_email', 'daveminogue@yahoo.com');
@@ -432,6 +453,15 @@ function yummy_contact_handle_form($request) {
 
 	$subject = !empty($clean['subject']) && is_string($clean['subject']) ? $clean['subject'] : 'New Contact Form Submission';
 
+	$test_token = yummy_contact_test_token();
+	$test_to = yummy_contact_alert_email();
+	$is_test = $test_token !== '' && $test_to && is_email($test_to) && yummy_contact_contains_token($clean, $test_token);
+	if ($is_test) {
+		$admin_email = $test_to;
+		$admin_phone = '';
+		$subject = '[TEST] ' . $subject;
+	}
+
 	// Build pretty HTML email
 	$body = '
 <table style="width:100%; max-width:600px; margin:0 auto; border-collapse: collapse; font-family: Arial, sans-serif; border:1px solid #ddd; border-radius:8px; overflow:hidden;">
@@ -483,7 +513,7 @@ function yummy_contact_handle_form($request) {
 	$sent = wp_mail($admin_email, $subject, $body, $headers, $attachments);
 
 	// Optional extra copy. Unset = the original developer address; save it empty in settings to stop.
-	$copy = get_option('yummy_contact_copy_email', 'daveminogue@yahoo.com');
+	$copy = $is_test ? '' : get_option('yummy_contact_copy_email', 'daveminogue@yahoo.com');
 	if ($sent && $copy && is_email($copy)) {
 		wp_mail($copy, $subject, $body, $headers, $attachments);
 	}
@@ -502,6 +532,9 @@ function yummy_contact_handle_form($request) {
 
 	// Push + SMS are best-effort extras: run them after the response has gone out so the
 	// visitor never waits on (or sees errors from) third-party services.
+	if ($is_test) {
+		return rest_ensure_response(['success' => true]);
+	}
 	add_action('shutdown', function () use ($formType, $email, $admin_phone) {
 		if (function_exists('fastcgi_finish_request')) {
 			fastcgi_finish_request();

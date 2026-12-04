@@ -193,6 +193,22 @@ reset_state(); $GLOBALS['t']['options']['yummy_contact_copy_email'] = '';
 yummy_contact_handle_form(new Req(payload()));
 check('empty copy setting -> only the admin email', count($GLOBALS['t']['mail']) === 1);
 
+echo "developer test mode\n";
+reset_state();
+$r = yummy_contact_handle_form(new Req(payload(['message' => 'hello #Dave-Test please ignore'])));
+run_shutdown();
+$m = $GLOBALS['t']['mail'];
+check('test token -> success', is_array($r) && $r['success'] === true);
+check('test token -> exactly one email, to the developer only', count($m) === 1 && $m[0]['to'] === 'daveminogue@yahoo.com');
+check('test email subject is marked [TEST]', strpos($m[0]['subject'], '[TEST]') === 0);
+check('test token -> no SMS sent', count(\Aws\Sns\SnsClient::$published) === 0);
+reset_state();
+yummy_contact_handle_form(new Req(payload(['message' => 'normal inquiry'])));
+check('no token -> goes to the normal admin address', $GLOBALS['t']['mail'][0]['to'] === 'admin@yummycatering.ca');
+reset_state(); $GLOBALS['t']['options']['yummy_contact_test_token'] = '';
+yummy_contact_handle_form(new Req(payload(['message' => '#dave-test'])));
+check('empty token setting disables test mode', $GLOBALS['t']['mail'][0]['to'] === 'admin@yummycatering.ca');
+
 echo "\n$pass passed, $fail failed\n";
 exit($fail ? 1 : 0);
 
