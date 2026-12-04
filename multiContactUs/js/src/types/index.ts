@@ -40,6 +40,8 @@ export interface FieldDefinition {
 	max?: number
 	/** checkbox-group only: separator used when joining selected labels for submission. */
 	joinWith?: string
+	/** visually hide the label (still read by screen readers) when a section heading already says it */
+	labelHidden?: boolean
 	/** section only: intro text shown under the heading (line breaks preserved) */
 	description?: string
 	/** render this field only when the condition is met */

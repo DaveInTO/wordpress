@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, computed, watch } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { ChevronDown } from 'lucide-vue-next'
 import { Label } from '@/components/ui/label'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -19,9 +19,9 @@ const props = defineProps<{
 const form = ref<Record<string, any>>({})
 const submitted = ref(false)
 const missingFields = ref<string[]>([])
-const uploadProgress = reactive<Record<string, number[]>>({})
+const honeypot = ref('') // hidden spam trap; real visitors never fill it
 
-const { submitForm, loading, error } = useSubmitForm()
+const { submitForm, loading, error, progress } = useSubmitForm()
 
 const INPUT_TYPES = ['text', 'email', 'number', 'url', 'date', 'tel', 'datetime-local']
 
@@ -77,12 +77,26 @@ const isEmpty = (value: any) => {
 	return value === null || value === undefined || String(value).trim() === ''
 }
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
+
 const validate = () => {
-	missingFields.value = visibleFields.value
-		.filter((f) => f.fieldtype !== 'section' && f.required && isEmpty(form.value[f.name]))
-		.map((f) => f.label)
-	return missingFields.value.length === 0
+	const problems: string[] = []
+	visibleFields.value.forEach((f) => {
+		if (f.fieldtype === 'section') return
+		const value = form.value[f.name]
+		if (f.required && isEmpty(value)) {
+			problems.push(f.label)
+		} else if (f.fieldtype === 'email' && !isEmpty(value) && !EMAIL_RE.test(String(value).trim())) {
+			problems.push(`${f.label} (enter a valid email address)`)
+		}
+	})
+	missingFields.value = problems
+	return problems.length === 0
 }
+
+const hasSelectedFiles = computed(() =>
+	Object.values(form.value).some((v) => Array.isArray(v) && v.length > 0 && v[0] instanceof File)
+)
 
 const toggleInGroup = (fieldName: string, value: string | number, checked: boolean) => {
 	const current: Array<string | number> = form.value[fieldName] ?? []
@@ -123,6 +137,7 @@ const serialize = () => {
 	})
 
 	payload.formType = props.title
+	payload.contact_hp = honeypot.value
 	// Stringified so it survives both the JSON and multipart submission paths.
 	payload._labels = JSON.stringify(labels)
 	return payload
@@ -150,7 +165,6 @@ const onFileChange = (event: Event, fieldName: string, multiple?: boolean) => {
 
 	const files = multiple ? Array.from(target.files) : [target.files[0]]
 	form.value[fieldName] = files
-	uploadProgress[fieldName] = files.map(() => 0)
 }
 </script>
 
@@ -172,8 +186,8 @@ const onFileChange = (event: Event, fieldName: string, multiple?: boolean) => {
 	</div>
 
 	<form v-else @submit.prevent="handleSubmit" novalidate class="yc:space-y-5 yc:w-full">
-		<Alert v-if="missingFields.length" variant="destructive" class="yc:mb-4">
-		<AlertTitle>Please complete the required fields</AlertTitle>
+		<Alert v-if="missingFields.length" variant="destructive" class="yc:mb-4" role="alert">
+		<AlertTitle>Please check these fields</AlertTitle>
 		<AlertDescription>
 		<ul class="yc:ml-4 yc:list-disc">
 			<li v-for="field in missingFields" :key="field">{{ field }}</li>
@@ -195,8 +209,9 @@ const onFileChange = (event: Event, fieldName: string, multiple?: boolean) => {
 			<div v-else class="yc:space-y-1">
 				<Label
 						v-if="field.fieldtype !== 'checkbox'"
-						:for="field.name"
-						class="yc:block yc:text-sm yc:font-medium yc:text-slate-700"
+						:id="field.name + '-label'"
+						:for="field.fieldtype === 'radio' || field.fieldtype === 'checkbox-group' ? undefined : field.name"
+						:class="['yc:block yc:text-sm yc:font-medium yc:text-slate-700', field.labelHidden ? 'yc:sr-only' : '']"
 						>
 						{{ field.label }}
 						<span v-if="field.required" class="yc:text-red-500">*</span>
@@ -237,7 +252,7 @@ const onFileChange = (event: Event, fieldName: string, multiple?: boolean) => {
 					<div
 							v-else-if="field.fieldtype === 'checkbox-group'"
 							role="group"
-							:aria-labelledby="field.name"
+							:aria-labelledby="field.name + '-label'"
 							class="yc:space-y-2 yc:pt-1"
 							>
 							<label
@@ -261,7 +276,7 @@ const onFileChange = (event: Event, fieldName: string, multiple?: boolean) => {
 					<div
 							v-else-if="field.fieldtype === 'radio'"
 							role="radiogroup"
-							:aria-labelledby="field.name"
+							:aria-labelledby="field.name + '-label'"
 							class="yc:space-y-2 yc:pt-1"
 							>
 							<label
@@ -308,11 +323,8 @@ const onFileChange = (event: Event, fieldName: string, multiple?: boolean) => {
 								:class="fieldClass"
 								/>
 						<ul v-if="form[field.name] && form[field.name].length" class="yc:mt-2 yc:list-disc yc:pl-5 yc:text-sm yc:text-gray-600">
-							<li v-for="(file, index) in form[field.name]" :key="file.name" class="yc:mb-1">
+							<li v-for="(file, index) in form[field.name]" :key="file.name + '-' + index" class="yc:mb-1">
 								{{ file.name }}
-								<div v-if="uploadProgress[field.name]?.[index] !== undefined" class="yc:h-2 yc:mt-1 yc:bg-gray-200 yc:rounded">
-									<div class="yc:h-2 yc:bg-red-500 yc:rounded" :style="{ width: uploadProgress[field.name][index] + '%' }"></div>
-								</div>
 							</li>
 						</ul>
 					</div>
@@ -321,16 +333,24 @@ const onFileChange = (event: Event, fieldName: string, multiple?: boolean) => {
 			</div>
 		</template>
 
+		<!-- Honeypot: hidden from people, tempting to bots -->
+		<div aria-hidden="true" class="yc:absolute yc:-left-[9999px] yc:h-0 yc:w-0 yc:overflow-hidden">
+			<label>
+				Leave this field empty
+				<input v-model="honeypot" type="text" name="contact_hp" tabindex="-1" autocomplete="off" />
+			</label>
+		</div>
+
 		<div class="yc:pt-3 yc:mt-3">
 			<button
 					type="submit"
 					:disabled="loading"
 					class="yc:w-full yc:bg-red-600 yc:hover:bg-red-700 yc:disabled:opacity-60 yc:text-white yc:font-semibold yc:py-3 yc:rounded-xl yc:shadow-md yc:transition yc:active:scale-[.98]"
 					>
-					{{ loading ? 'Submitting...' : (props.submitLabel ?? 'Submit') }}
+					{{ loading ? (hasSelectedFiles && progress > 0 && progress < 100 ? `Uploading ${progress}%` : 'Submitting...') : (props.submitLabel ?? 'Submit') }}
 			</button>
 		</div>
 
-		<p v-if="error" class="yc:text-red-600 yc:mt-2">{{ error }}</p>
+		<p v-if="error" role="alert" class="yc:text-red-600 yc:mt-2">{{ error }}</p>
 	</form>
 </template>

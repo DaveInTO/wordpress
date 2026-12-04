@@ -1,10 +1,16 @@
 import { ref } from 'vue'
 
+const TIMEOUT_MS = 30000
+
 export function useSubmitForm(endpoint = '/wp-json/contact/v1/send') {
   const loading = ref(false)
   const error = ref<string | null>(null)
   const success = ref(false)
-  const progress = ref(0) // <-- progress percentage 0-100
+  const progress = ref(0) // upload progress, 0-100
+
+  // A non-empty list of File objects (an empty array is not a file field with files)
+  const isFileList = (v: unknown): v is File[] =>
+    Array.isArray(v) && v.length > 0 && v.every((f) => f instanceof File)
 
   /**
    * submitForm
@@ -17,9 +23,7 @@ export function useSubmitForm(endpoint = '/wp-json/contact/v1/send') {
       success.value = false
       progress.value = 0
 
-      const hasFiles = Object.values(formData).some(
-        (v) => v instanceof File || (Array.isArray(v) && v.every((f) => f instanceof File))
-      )
+      const hasFiles = Object.values(formData).some((v) => v instanceof File || isFileList(v))
 
       let body: FormData | string
 
@@ -29,10 +33,12 @@ export function useSubmitForm(endpoint = '/wp-json/contact/v1/send') {
           const value = formData[key]
           if (value instanceof File) {
             multipart.append(key, value)
-          } else if (Array.isArray(value) && value.every((v) => v instanceof File)) {
+          } else if (isFileList(value)) {
             value.forEach((file) => multipart.append(key + '[]', file))
+          } else if (Array.isArray(value)) {
+            if (value.length) multipart.append(key, value.join(', '))
           } else {
-            multipart.append(key, value)
+            multipart.append(key, value ?? '')
           }
         }
         body = multipart
@@ -43,6 +49,7 @@ export function useSubmitForm(endpoint = '/wp-json/contact/v1/send') {
       // Use XMLHttpRequest for upload progress
       const xhr = new XMLHttpRequest()
       xhr.open('POST', endpoint, true)
+      xhr.timeout = TIMEOUT_MS
 
       if (!hasFiles) {
         xhr.setRequestHeader('Content-Type', 'application/json')
@@ -63,22 +70,24 @@ export function useSubmitForm(endpoint = '/wp-json/contact/v1/send') {
         }
       }
 
-      xhr.onload = () => {
+      const fail = (message: string) => {
         loading.value = false
+        error.value = message
+        reject(new Error(message))
+      }
+
+      xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) {
+          loading.value = false
           success.value = true
           resolve(parseBody() ?? {})
         } else {
-          error.value = parseBody()?.message || 'Submission failed. Please try again or call us at 416-532-5250.'
-          reject(new Error(error.value ?? 'Unknown error'))
+          fail(parseBody()?.message || 'Submission failed. Please try again or call us at 416-532-5250.')
         }
       }
 
-      xhr.onerror = () => {
-        loading.value = false
-        error.value = 'Network error'
-        reject(new Error(error.value))
-      }
+      xhr.onerror = () => fail('Network error. Please check your connection and try again.')
+      xhr.ontimeout = () => fail('The request timed out. Please try again or call us at 416-532-5250.')
 
       xhr.send(body)
     })
@@ -89,7 +98,6 @@ export function useSubmitForm(endpoint = '/wp-json/contact/v1/send') {
     loading,
     error,
     success,
-    progress, // <-- reactive progress value
+    progress,
   }
 }
-

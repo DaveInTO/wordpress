@@ -1,132 +1,333 @@
 <?php
 /*
 Plugin Name: Yummy Contact With Push Notifications
-Description: Handles dynamic contact and form submissions via AWS SNS, email, and optional file uploads.
-Version: 1.2
+Description: Handles dynamic contact and form submissions via email, web push and AWS SNS SMS, with optional file uploads.
+Version: 1.3
 Author: Dave Minogue
  */
 
+defined('ABSPATH') || exit;
+
 use Aws\Sns\SnsClient;
-use Aws\Exception\AwsException;
 use Minishlink\WebPush\WebPush;
 use Minishlink\WebPush\Subscription;
 
-//Set Up DB
-register_activation_hook(__FILE__, 'yummy_contact_install');
+define('YUMMY_CONTACT_DB_VERSION', '2');
 
-function yummy_contact_install() {
-    global $wpdb;
+// Submission limits (public endpoint)
+define('YUMMY_CONTACT_RATE_LIMIT', 10);          // attempts per IP per window
+define('YUMMY_CONTACT_RATE_WINDOW', 10 * MINUTE_IN_SECONDS);
+define('YUMMY_CONTACT_MAX_FILES', 5);
+define('YUMMY_CONTACT_MAX_BYTES', 10 * 1024 * 1024); // total attachment size
 
-    $table = $wpdb->prefix . 'yummy_push_subscriptions';
-    $charset = $wpdb->get_charset_collate();
-
-    $sql = "CREATE TABLE $table (
-        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-        endpoint TEXT NOT NULL,
-        p256dh VARCHAR(255) NOT NULL,
-        auth VARCHAR(255) NOT NULL,
-        created TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        PRIMARY KEY (id),
-        UNIQUE KEY endpoint (endpoint(191))
-    ) $charset;";
-
-    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
-    dbDelta($sql);
+/* ------------------------------------------------------------------
+ * Dependencies (composer vendor/ may be absent on a broken deploy:
+ * never let that take the site down)
+ * ------------------------------------------------------------------ */
+$yummy_autoload = __DIR__ . '/vendor/autoload.php';
+if (!class_exists('Aws\Sns\SnsClient') && file_exists($yummy_autoload)) {
+	require_once $yummy_autoload;
 }
 
+function yummy_contact_sns_available() {
+	return class_exists('Aws\Sns\SnsClient');
+}
+
+function yummy_contact_push_available() {
+	return class_exists('Minishlink\WebPush\WebPush');
+}
+
+/* ------------------------------------------------------------------
+ * Database
+ * ------------------------------------------------------------------ */
+register_activation_hook(__FILE__, 'yummy_contact_install');
+add_action('plugins_loaded', 'yummy_contact_maybe_upgrade');
+
+function yummy_contact_maybe_upgrade() {
+	if (get_option('yummy_contact_db_version') !== YUMMY_CONTACT_DB_VERSION) {
+		yummy_contact_install();
+	}
+}
+
+function yummy_contact_install() {
+	global $wpdb;
+
+	$table = $wpdb->prefix . 'yummy_push_subscriptions';
+	$charset = $wpdb->get_charset_collate();
+
+	// dbDelta: one column per line, two spaces after PRIMARY KEY
+	$sql = "CREATE TABLE $table (
+		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+		endpoint TEXT NOT NULL,
+		p256dh VARCHAR(255) NOT NULL,
+		auth VARCHAR(255) NOT NULL,
+		user_id BIGINT UNSIGNED NULL,
+		created TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY  (id),
+		UNIQUE KEY endpoint (endpoint(191))
+	) $charset;";
+
+	require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+	dbDelta($sql);
+	update_option('yummy_contact_db_version', YUMMY_CONTACT_DB_VERSION);
+}
+
+/* ------------------------------------------------------------------
+ * Push subscription (admin only, nonce protected)
+ * ------------------------------------------------------------------ */
 add_action('wp_ajax_save_push_subscription', 'yummy_save_push_subscription');
 
 function yummy_save_push_subscription() {
-    if (!current_user_can('manage_options')) {
-        wp_send_json_error('Unauthorized', 403);
-    }
+	if (!current_user_can('manage_options')) {
+		wp_send_json_error('Unauthorized', 403);
+	}
+	check_ajax_referer('yummy_push', 'nonce');
 
-    $sub = json_decode(file_get_contents('php://input'), true);
-    if (!$sub || empty($sub['endpoint'])) {
-        wp_send_json_error('Invalid subscription');
-    }
+	$sub = json_decode(file_get_contents('php://input'), true);
+	if (
+		!is_array($sub)
+		|| empty($sub['endpoint']) || !is_string($sub['endpoint']) || strpos($sub['endpoint'], 'https://') !== 0
+		|| empty($sub['keys']['p256dh']) || empty($sub['keys']['auth'])
+	) {
+		wp_send_json_error('Invalid subscription', 400);
+	}
 
-    global $wpdb;
-    $table = $wpdb->prefix . 'yummy_push_subscriptions';
+	global $wpdb;
+	$table = $wpdb->prefix . 'yummy_push_subscriptions';
 
-    $wpdb->replace($table, [
-        'endpoint' => $sub['endpoint'],
-        'p256dh'   => $sub['keys']['p256dh'],
-        'auth'     => $sub['keys']['auth'],
-        'user_id'  => get_current_user_id(),
-    ], ['%s','%s','%s','%d']);
+	$wpdb->replace($table, [
+		'endpoint' => $sub['endpoint'],
+		'p256dh'   => (string) $sub['keys']['p256dh'],
+		'auth'     => (string) $sub['keys']['auth'],
+		'user_id'  => get_current_user_id(),
+	], ['%s', '%s', '%s', '%d']);
 
-    wp_send_json_success();
+	wp_send_json_success();
 }
 
-if (!class_exists('Aws\Sns\SnsClient')) {
-	require_once __DIR__ . '/vendor/autoload.php';
+/** The private VAPID key can live in wp-config.php (preferred) or in the options table. */
+function yummy_contact_vapid_private() {
+	return defined('YUMMY_VAPID_PRIVATE') ? YUMMY_VAPID_PRIVATE : get_option('yummy_vapid_private');
 }
 
-/**
- * Register unified REST API endpoint
- */
+function yummy_contact_notification_email() {
+	return get_option('yummy_contact_email', get_bloginfo('admin_email'));
+}
+
+/* ------------------------------------------------------------------
+ * REST endpoint
+ * ------------------------------------------------------------------ */
 add_action('rest_api_init', function() {
 	register_rest_route('contact/v1', '/send', [
 		'methods' => 'POST',
 		'callback' => 'yummy_contact_handle_form',
+		// Public form. Abuse is limited in the handler: honeypot, rate limit, validation, upload limits.
 		'permission_callback' => '__return_true',
 	]);
 });
 
-
 function yummy_send_web_push($title, $body, $url = '') {
-    global $wpdb;
+	global $wpdb;
 
-    $subs = $wpdb->get_results("SELECT * FROM {$wpdb->prefix}yummy_push_subscriptions");
-    if (!$subs) return;
+	if (!yummy_contact_push_available()) return;
 
-    $auth = [
-        'VAPID' => [
-            'subject' => 'mailto:admin@yoursite.com',
-            'publicKey' => get_option('yummy_vapid_public'),
-            'privateKey' => get_option('yummy_vapid_private'),
-        ]
-    ];
+	$table = $wpdb->prefix . 'yummy_push_subscriptions';
+	$subs = $wpdb->get_results("SELECT * FROM $table");
+	if (!$subs) return;
 
-    $webPush = new WebPush($auth);
+	$public  = get_option('yummy_vapid_public');
+	$private = yummy_contact_vapid_private();
+	if (!$public || !$private) return;
 
-    foreach ($subs as $sub) {
-        $subscription = Subscription::create([
-            'endpoint' => $sub->endpoint,
-            'publicKey' => $sub->p256dh,
-            'authToken' => $sub->auth,
-        ]);
+	$webPush = new WebPush([
+		'VAPID' => [
+			'subject' => 'mailto:' . yummy_contact_notification_email(),
+			'publicKey' => $public,
+			'privateKey' => $private,
+		]
+	]);
 
-        $payload = json_encode([
-            'title' => $title,
-            'body'  => $body,
-            'url'   => $url,
-        ]);
+	foreach ($subs as $sub) {
+		$webPush->queueNotification(
+			Subscription::create([
+				'endpoint' => $sub->endpoint,
+				'publicKey' => $sub->p256dh,
+				'authToken' => $sub->auth,
+			]),
+			wp_json_encode(['title' => $title, 'body' => $body, 'url' => $url])
+		);
+	}
 
-        $webPush->queueNotification($subscription, $payload);
-    }
+	foreach ($webPush->flush() as $report) {
+		if ($report->isSuccess()) continue;
 
-    // Actually send all queued notifications
-    foreach ($webPush->flush() as $report) {
-        if (!$report->isSuccess()) {
-            error_log('Push failed: ' . $report->getEndpoint());
-        } else {
-            error_log('Push sent: ' . $report->getEndpoint());
-        }
-    }
+		if ($report->isSubscriptionExpired()) {
+			// Gone (404/410): stop retrying dead devices on every submission
+			$wpdb->delete($table, ['endpoint' => $report->getEndpoint()], ['%s']);
+		} else {
+			error_log('Yummy contact: push failed: ' . $report->getReason());
+		}
+	}
 }
+
+/** Log a notification failure and email the admin about it at most once per 6 hours. */
+function yummy_contact_alert_failure($what, $detail) {
+	error_log("Yummy contact: $what failed: $detail");
+
+	$key = 'yummy_alert_' . md5($what);
+	if (get_transient($key)) return;
+	set_transient($key, 1, 6 * HOUR_IN_SECONDS);
+
+	wp_mail(
+		yummy_contact_notification_email(),
+		"Yummy contact: $what notifications are failing",
+		"The contact form is still emailing inquiries, but $what notifications failed:\n\n$detail\n\n"
+		. "You will not be alerted again about this for 6 hours."
+	);
+}
+
+/** Best-effort extras (web push + SMS). Runs after the visitor already has their response. */
+function yummy_contact_notify($formType, $email, $admin_phone) {
+	$headline = "{$formType} Form Submission from {$email}";
+
+	try {
+		yummy_send_web_push($headline, 'A new contact form submission was received', admin_url('admin.php'));
+	} catch (\Throwable $e) {
+		yummy_contact_alert_failure('Web push', $e->getMessage());
+	}
+
+	if (!yummy_contact_sns_available() || !$admin_phone) return;
+
+	try {
+		$sns = new SnsClient([
+			'version' => 'latest',
+			'region'  => 'ca-central-1',
+			'credentials' => [
+				'key'    => defined('AWS_ACCESS_KEY_ID') ? AWS_ACCESS_KEY_ID : '',
+				'secret' => defined('AWS_SECRET_ACCESS_KEY') ? AWS_SECRET_ACCESS_KEY : '',
+			],
+		]);
+		// SMS type/sender are sent per message: the account-level SetSMSAttributes call needed an
+		// extra IAM permission (sns:SetSMSAttributes) and ran on every submission.
+		$sns->publish([
+			'PhoneNumber' => '+' . preg_replace('/\D/', '', $admin_phone),
+			'Message'  => $headline,
+			'MessageAttributes' => [
+				'AWS.SNS.SMS.SMSType'  => ['DataType' => 'String', 'StringValue' => 'Transactional'],
+				'AWS.SNS.SMS.SenderID' => ['DataType' => 'String', 'StringValue' => 'YCatering'],
+			],
+		]);
+	} catch (\Throwable $e) {
+		yummy_contact_alert_failure('SMS', $e->getMessage());
+	}
+}
+
+function yummy_contact_client_ip() {
+	$ip = isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+	// Behind a proxy/CDN, hook this filter to return the real client address.
+	return apply_filters('yummy_contact_client_ip', $ip);
+}
+
+/** Count this attempt and report whether the client is over the limit. */
+function yummy_contact_rate_limited() {
+	$key = 'yummy_rl_' . md5(yummy_contact_client_ip());
+	$count = (int) get_transient($key);
+	if ($count >= YUMMY_CONTACT_RATE_LIMIT) return true;
+	set_transient($key, $count + 1, YUMMY_CONTACT_RATE_WINDOW);
+	return false;
+}
+
+if (!function_exists('yummy_contact_is_uploaded')) {
+	function yummy_contact_is_uploaded($path) {
+		return is_uploaded_file($path);
+	}
+}
+
+/**
+ * Validate and copy uploaded files to named temp files.
+ * @return array|WP_Error ['paths' => string[], 'names' => string[]]
+ */
+function yummy_contact_collect_files() {
+	$allowed = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'png', 'jpg', 'jpeg', 'gif', 'txt', 'csv'];
+	$items = [];
+
+	foreach ($_FILES as $file) {
+		if (is_array($file['tmp_name'])) {
+			foreach ($file['tmp_name'] as $i => $tmp) {
+				$items[] = ['tmp' => $tmp, 'name' => $file['name'][$i] ?? '', 'error' => $file['error'][$i] ?? UPLOAD_ERR_NO_FILE, 'size' => (int) ($file['size'][$i] ?? 0)];
+			}
+		} else {
+			$items[] = ['tmp' => $file['tmp_name'], 'name' => $file['name'] ?? '', 'error' => $file['error'] ?? UPLOAD_ERR_NO_FILE, 'size' => (int) ($file['size'] ?? 0)];
+		}
+	}
+
+	$items = array_values(array_filter($items, function ($f) {
+		return !empty($f['tmp']) && $f['error'] === UPLOAD_ERR_OK && yummy_contact_is_uploaded($f['tmp']);
+	}));
+
+	if (count($items) > YUMMY_CONTACT_MAX_FILES) {
+		return new WP_Error('too_many_files', 'Please attach no more than ' . YUMMY_CONTACT_MAX_FILES . ' files.', ['status' => 400]);
+	}
+	if (array_sum(array_column($items, 'size')) > YUMMY_CONTACT_MAX_BYTES) {
+		return new WP_Error('files_too_large', 'Attachments are too large. Please keep them under 10 MB in total.', ['status' => 400]);
+	}
+
+	$paths = [];
+	$names = [];
+	foreach ($items as $f) {
+		$name = sanitize_file_name($f['name']);
+		$ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+		if (!in_array($ext, $allowed, true)) {
+			yummy_contact_cleanup_files($paths);
+			return new WP_Error('bad_file_type', 'That file type is not accepted. Please attach a PDF, Office document, image, or text file.', ['status' => 400]);
+		}
+		// wp_tempnam() would rename deck.pdf to deck.tmp, so use a private temp folder and keep the real name
+		$dir = trailingslashit(get_temp_dir()) . 'yummy-contact-' . wp_generate_password(12, false);
+		if (!mkdir($dir, 0700) && !is_dir($dir)) {
+			yummy_contact_cleanup_files($paths);
+			return new WP_Error('upload_failed', 'We could not process your attachment. Please try again.', ['status' => 500]);
+		}
+		$dest = $dir . '/' . ($name !== '' ? $name : 'attachment.' . $ext);
+		copy($f['tmp'], $dest);
+		$paths[] = $dest;
+		$names[] = basename($dest);
+	}
+
+	return ['paths' => $paths, 'names' => $names];
+}
+
+/** Delete temp attachments and the private folder each one lives in. */
+function yummy_contact_cleanup_files($paths) {
+	foreach ($paths as $p) {
+		if (!is_string($p)) continue;
+		if (file_exists($p)) @unlink($p);
+		$dir = dirname($p);
+		if (strpos(basename($dir), 'yummy-contact-') === 0) @rmdir($dir);
+	}
+}
+
 /**
  * Handle incoming form (JSON or multipart)
  */
 function yummy_contact_handle_form($request) {
-	$email = '';
-	$formType = '';
 	$params = $request->get_json_params();
 
 	// If multipart/form-data (file uploads)
 	if (empty($params)) {
 		$params = $request->get_body_params();
+	}
+	if (!is_array($params)) {
+		$params = [];
+	}
+
+	// Honeypot: real visitors never fill this hidden field. Pretend success, send nothing.
+	if (!empty($params['contact_hp'])) {
+		return rest_ensure_response(['success' => true]);
+	}
+	unset($params['contact_hp']);
+
+	if (yummy_contact_rate_limited()) {
+		return new WP_Error('rate_limited', 'Too many submissions. Please wait a few minutes and try again, or call us at 416-532-5250.', ['status' => 429]);
 	}
 
 	// Field labels sent by the front end so the notification email reads like the form
@@ -137,11 +338,12 @@ function yummy_contact_handle_form($request) {
 		$decoded = json_decode(is_string($params['_labels']) ? $params['_labels'] : '', true);
 		if (is_array($decoded)) {
 			foreach ($decoded as $k => $v) {
+				// not sanitize_key(): it lowercases, and field names are camelCase
 				$labels[preg_replace('/[^A-Za-z0-9_\-]/', '', (string) $k)] = sanitize_text_field((string) $v);
 			}
 		}
-		unset($params['_labels']);
 	}
+	unset($params['_labels']);
 
 	// Sanitize all incoming fields dynamically, including nested array values
 	$sanitize_deep = function ($value) use (&$sanitize_deep) {
@@ -156,63 +358,37 @@ function yummy_contact_handle_form($request) {
 		$clean[$k] = $sanitize_deep($v);
 	}
 
+	// Every form collects an email address; without a valid one the lead can't be answered.
+	$email = isset($clean['email']) && is_string($clean['email']) ? $clean['email'] : '';
+	if (!is_email($email)) {
+		return new WP_Error('invalid_email', 'Please enter a valid email address.', ['status' => 400]);
+	}
+	$formType = isset($clean['formType']) && is_string($clean['formType']) ? $clean['formType'] : '';
+
+	$files = yummy_contact_collect_files();
+	if (is_wp_error($files)) {
+		return $files;
+	}
+	$attachments = $files['paths'];
+	if ($files['names']) {
+		$clean['attachment'] = $files['names'];
+	}
+
 	// Duplicate guard: the same submission arriving again within a couple of minutes
 	// (double click, retry after a slow response) is acknowledged but not re-sent.
-	$file_sig = [];
-	foreach ($_FILES as $f) {
-		$file_sig[] = [$f['name'] ?? '', $f['size'] ?? 0];
-	}
-	$dedupe_key = 'yummy_contact_' . md5(wp_json_encode([$clean, $file_sig]));
+	// Claimed before sending so a concurrent twin sees it; released if the email fails.
+	$dedupe_key = 'yummy_contact_' . md5(wp_json_encode($clean));
 	if (get_transient($dedupe_key)) {
+		yummy_contact_cleanup_files($attachments);
 		return rest_ensure_response(['success' => true, 'duplicate' => true]);
 	}
+	set_transient($dedupe_key, 1, 2 * MINUTE_IN_SECONDS);
 
-	$attachments = [];
-if (!empty($_FILES)) {
-    foreach ($_FILES as $file) {
-
-        // Multiple files
-        if (is_array($file['tmp_name'])) {
-            foreach ($file['tmp_name'] as $i => $tmp_name) {
-                if (
-                    !empty($tmp_name) &&
-                    $file['error'][$i] === UPLOAD_ERR_OK &&
-                    is_uploaded_file($tmp_name)
-                ) {
-                    $original_name = sanitize_file_name($file['name'][$i]);
-
-                    // Create a temp file with the correct filename
-                    $new_path = wp_tempnam($original_name);
-                    copy($tmp_name, $new_path);
-
-                    $attachments[] = $new_path;
-                    $clean['attachment'][] = $original_name;
-                }
-            }
-        }
-        // Single file
-        else {
-            if (
-                !empty($file['tmp_name']) &&
-                $file['error'] === UPLOAD_ERR_OK &&
-                is_uploaded_file($file['tmp_name'])
-            ) {
-                $original_name = sanitize_file_name($file['name']);
-
-                $new_path = wp_tempnam($original_name);
-                copy($file['tmp_name'], $new_path);
-
-                $attachments[] = $new_path;
-                $clean['attachment'][] = $original_name;
-            }
-        }
-    }
-}
 	// Load admin-configured email & phone
-	$admin_email = get_option('yummy_contact_email', get_bloginfo('admin_email'));
+	$admin_email = yummy_contact_notification_email();
 	$admin_phone = get_option('yummy_contact_phone', '16474007782');
 
-	$subject = !empty($clean['subject']) ? sanitize_text_field($clean['subject']) : 'New Contact Form Submission';
+	$subject = !empty($clean['subject']) && is_string($clean['subject']) ? $clean['subject'] : 'New Contact Form Submission';
 
 	// Build pretty HTML email
 	$body = '
@@ -228,7 +404,8 @@ if (!empty($_FILES)) {
 	    <table style="width:100%; border-collapse: collapse;">
 ';
 
-	// Flag tour requests so the team knows to follow up with available dates
+	// Flag tour requests so the team knows to follow up with available dates.
+	// Depends on the "Yes, please contact me..." option label in js/src/data/index.ts.
 	if (isset($clean['tourTasting']) && is_string($clean['tourTasting']) && stripos($clean['tourTasting'], 'Yes') === 0) {
 		$body .= '<tr><td colspan="2" style="padding:14px; background:#fff3b0; border:2px solid #f5b800; text-align:center; color:#7a4b00;">'
 			. '<div style="font-size:18px; font-weight:bold;">&#9733; Tour and tasting requested</div>'
@@ -237,9 +414,7 @@ if (!empty($_FILES)) {
 	}
 
 	foreach ($clean as $key => $value) {
-		if ($key === 'subject') continue; // Already used as email subject
-		if ($key === 'email') {$email = $value;} 
-		if ($key === 'formType') {$formType = $value;continue;} 
+		if ($key === 'subject' || $key === 'formType') continue; // subject is the email subject
 		if ($value === '' || $value === []) continue; // skip fields the user left blank
 		$body .= '<tr>';
 		$body .= '<td style="padding:8px; font-weight:bold; border:1px solid #eee; background:#f9f9f9;">' . esc_html($labels[$key] ?? $key) . '</td>';
@@ -259,21 +434,23 @@ if (!empty($_FILES)) {
 </table>
 ';
 
-	$headers = ['Content-Type: text/html; charset=UTF-8'];
+	// Reply-To lets the team answer the inquiry straight from the notification
+	$headers = ['Content-Type: text/html; charset=UTF-8', 'Reply-To: ' . $email];
 
 	// The email is what matters: if it can't be sent, tell the visitor so they can retry.
 	$sent = wp_mail($admin_email, $subject, $body, $headers, $attachments);
-	// Internal copy; its failure must never affect the visitor.
-	wp_mail('daveminogue@yahoo.com', $subject, $body, $headers, $attachments);
 
-	foreach ($attachments as $tmp) {
-		if (is_string($tmp) && file_exists($tmp)) {
-			@unlink($tmp);
-		}
+	// Optional extra copy. Unset = the original developer address; save it empty in settings to stop.
+	$copy = get_option('yummy_contact_copy_email', 'daveminogue@yahoo.com');
+	if ($sent && $copy && is_email($copy)) {
+		wp_mail($copy, $subject, $body, $headers, $attachments);
 	}
 
+	yummy_contact_cleanup_files($attachments);
+
 	if (!$sent) {
-		error_log('Yummy contact: wp_mail failed for ' . $formType . ' submission from ' . $email);
+		delete_transient($dedupe_key); // let the visitor retry
+		error_log('Yummy contact: wp_mail failed for a ' . $formType . ' submission');
 		return new WP_Error(
 			'mail_error',
 			'Sorry, we could not send your inquiry. Please try again or call us at 416-532-5250.',
@@ -281,49 +458,21 @@ if (!empty($_FILES)) {
 		);
 	}
 
-	// Stop an immediate re-submit of the same form from sending a second copy
-	set_transient($dedupe_key, 1, 2 * MINUTE_IN_SECONDS);
-
-	// Everything below is a best-effort extra notification. The inquiry has already been
-	// received, so a push or SMS failure is logged and never shown to the visitor.
-	try {
-		yummy_send_web_push(
-			"{$formType} Form Submission from {$email}",
-			'A new contact form submission was received',
-			admin_url('admin.php')
-		);
-	} catch (\Throwable $e) {
-		error_log('Yummy contact: web push failed: ' . $e->getMessage());
-	}
-
-	try {
-		$sns = new Aws\Sns\SnsClient([
-			'version' => 'latest',
-			'region'  => 'ca-central-1',
-			'credentials' => [
-				'key'    => defined('AWS_ACCESS_KEY_ID') ? AWS_ACCESS_KEY_ID : '',
-				'secret' => defined('AWS_SECRET_ACCESS_KEY') ? AWS_SECRET_ACCESS_KEY : '',
-			],
-		]);
-		$sns->SetSMSAttributes([
-			'attributes' => [
-				'DefaultSenderID' => 'YCatering',
-				'DefaultSMSType' => 'Transactional'
-			]
-		]);
-		$sns->publish([
-			'PhoneNumber' => "+" . $admin_phone,
-			'Message'  => "{$formType} Form Submission from {$email}",
-		]);
-	} catch (\Throwable $e) {
-		error_log('Yummy contact: SNS SMS failed: ' . $e->getMessage());
-	}
+	// Push + SMS are best-effort extras: run them after the response has gone out so the
+	// visitor never waits on (or sees errors from) third-party services.
+	add_action('shutdown', function () use ($formType, $email, $admin_phone) {
+		if (function_exists('fastcgi_finish_request')) {
+			fastcgi_finish_request();
+		}
+		yummy_contact_notify($formType, $email, $admin_phone);
+	}, 100);
 
 	return rest_ensure_response(['success' => true]);
 }
-/**
- * Admin Settings
- */
+
+/* ------------------------------------------------------------------
+ * Admin settings
+ * ------------------------------------------------------------------ */
 add_action('admin_menu', function() {
 	add_options_page(
 		'Yummy Contact Settings',
@@ -362,10 +511,19 @@ function yummy_contact_settings_page() {
 }
 
 add_action('admin_init', function() {
-	register_setting('yummy_contact_settings_group', 'yummy_contact_email');
-	register_setting('yummy_contact_settings_group', 'yummy_contact_phone');
-	register_setting('yummy_contact_settings_group', 'yummy_vapid_public');
-	register_setting('yummy_contact_settings_group', 'yummy_vapid_private');
+	register_setting('yummy_contact_settings_group', 'yummy_contact_email', ['sanitize_callback' => 'sanitize_email']);
+	register_setting('yummy_contact_settings_group', 'yummy_contact_copy_email', ['sanitize_callback' => function ($v) {
+		return $v === '' ? '' : sanitize_email($v);
+	}]);
+	register_setting('yummy_contact_settings_group', 'yummy_contact_phone', ['sanitize_callback' => function ($v) {
+		return preg_replace('/\D/', '', (string) $v);
+	}]);
+	register_setting('yummy_contact_settings_group', 'yummy_vapid_public', ['sanitize_callback' => 'sanitize_text_field']);
+	// Blank = keep the stored key (the key is never printed back into the page)
+	register_setting('yummy_contact_settings_group', 'yummy_vapid_private', ['sanitize_callback' => function ($v) {
+		$v = trim((string) $v);
+		return $v === '' ? get_option('yummy_vapid_private', '') : sanitize_text_field($v);
+	}]);
 
 	add_settings_section(
 		'yummy_contact_main_section',
@@ -380,8 +538,20 @@ add_action('admin_init', function() {
 		'yummy_contact_email_field',
 		'Notification Email',
 		function() {
-			$value = esc_attr(get_option('yummy_contact_email', get_bloginfo('admin_email')));
+			$value = esc_attr(yummy_contact_notification_email());
 			echo '<input type="email" name="yummy_contact_email" value="' . $value . '" class="regular-text" />';
+		},
+		'yummy_contact_settings',
+		'yummy_contact_main_section'
+	);
+
+	add_settings_field(
+		'yummy_contact_copy_email_field',
+		'Extra Copy To (optional)',
+		function() {
+			$value = esc_attr(get_option('yummy_contact_copy_email', 'daveminogue@yahoo.com'));
+			echo '<input type="email" name="yummy_contact_copy_email" value="' . $value . '" class="regular-text" />';
+			echo '<p class="description">A second address that receives every inquiry. Leave empty for none.</p>';
 		},
 		'yummy_contact_settings',
 		'yummy_contact_main_section'
@@ -393,6 +563,7 @@ add_action('admin_init', function() {
 		function() {
 			$value = esc_attr(get_option('yummy_contact_phone', ''));
 			echo '<input type="text" name="yummy_contact_phone" value="' . $value . '" class="regular-text" />';
+			echo '<p class="description">Digits only, with country code (for example 16474007782).</p>';
 		},
 		'yummy_contact_settings',
 		'yummy_contact_main_section'
@@ -412,35 +583,52 @@ add_action('admin_init', function() {
 		'yummy_contact_private_vapid_field',
 		'Private VAPID',
 		function() {
-			$value = esc_attr(get_option('yummy_vapid_private', ''));
-			echo '<input type="password" name="yummy_vapid_private" value="' . $value . '" class="regular-text" />';
+			if (defined('YUMMY_VAPID_PRIVATE')) {
+				echo '<em>Set in wp-config.php (YUMMY_VAPID_PRIVATE).</em>';
+				return;
+			}
+			$state = get_option('yummy_vapid_private') ? 'A key is saved. Enter a new one to replace it.' : 'No key saved.';
+			echo '<input type="password" name="yummy_vapid_private" value="" autocomplete="new-password" class="regular-text" />';
+			echo '<p class="description">' . esc_html($state) . ' Tip: define YUMMY_VAPID_PRIVATE in wp-config.php instead.</p>';
 		},
 		'yummy_contact_settings',
 		'yummy_contact_main_section'
 	);
 });
+
+/* ------------------------------------------------------------------
+ * Front end + admin assets
+ * ------------------------------------------------------------------ */
 add_shortcode('contact_us_app', 'yummy_contact_shortcode');
+
+/** Cache-bust with the file's mtime so a deploy is picked up immediately. */
+function yummy_contact_asset_version($relative) {
+	$path = __DIR__ . '/' . $relative;
+	return file_exists($path) ? (string) filemtime($path) : '1.0';
+}
+
 add_action('admin_enqueue_scripts', function($hook) {
-    if ($hook !== 'settings_page_yummy-contact-settings') {
-        return;
-    }
+	if ($hook !== 'settings_page_yummy-contact-settings') {
+		return;
+	}
 
-    wp_enqueue_script(
-        'yummy-push-admin',
-        plugin_dir_url(__FILE__) . 'assets/push-admin.js',
-        [],
-        '1.0',
-        true
-    );
+	wp_enqueue_script(
+		'yummy-push-admin',
+		plugin_dir_url(__FILE__) . 'assets/push-admin.js',
+		[],
+		yummy_contact_asset_version('assets/push-admin.js'),
+		true
+	);
 
-    wp_localize_script(
-        'yummy-push-admin',
-        'YUMMY_PUSH',
-        [
-            'vapidPublic' => get_option('yummy_vapid_public'),
-            'ajaxUrl'     => admin_url('admin-ajax.php'),
-        ]
-    );
+	wp_localize_script(
+		'yummy-push-admin',
+		'YUMMY_PUSH',
+		[
+			'vapidPublic' => get_option('yummy_vapid_public'),
+			'ajaxUrl'     => admin_url('admin-ajax.php'),
+			'nonce'       => wp_create_nonce('yummy_push'),
+		]
+	);
 });
 
 function yummy_contact_shortcode($atts = [], $content = null) {
@@ -451,20 +639,19 @@ function yummy_contact_shortcode($atts = [], $content = null) {
 	return ob_get_clean();
 }
 
-
 add_action('wp_enqueue_scripts', function() {
-    if (!is_page('contact-us')) return; // target page slug or ID directly
+	if (!is_page('contact-us')) return; // target page slug or ID directly
 
-    $plugin_url = plugin_dir_url(__FILE__);
-    wp_enqueue_style('contact-us-css', $plugin_url . 'assets/contact-us.css', [], '1.0');
-    wp_enqueue_script('contact-us-js', $plugin_url . 'assets/index.js', [], '1.0', true);
+	$plugin_url = plugin_dir_url(__FILE__);
+	wp_enqueue_style('contact-us-css', $plugin_url . 'assets/contact-us.css', [], yummy_contact_asset_version('assets/contact-us.css'));
+	wp_enqueue_script('contact-us-js', $plugin_url . 'assets/index.js', [], yummy_contact_asset_version('assets/index.js'), true);
 
-    // Only localize push for admins
-    if (is_user_logged_in() && current_user_can('manage_options')) {
-        wp_localize_script('contact-us-js', 'YUMMY_PUSH', [
-            'vapidPublic' => get_option('yummy_vapid_public'),
-            'ajaxUrl' => admin_url('admin-ajax.php'),
-        ]);
-    }
-},20);
-
+	// Only localize push for admins
+	if (is_user_logged_in() && current_user_can('manage_options')) {
+		wp_localize_script('contact-us-js', 'YUMMY_PUSH', [
+			'vapidPublic' => get_option('yummy_vapid_public'),
+			'ajaxUrl' => admin_url('admin-ajax.php'),
+			'nonce' => wp_create_nonce('yummy_push'),
+		]);
+	}
+}, 20);

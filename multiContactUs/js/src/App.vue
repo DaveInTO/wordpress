@@ -1,16 +1,17 @@
 <script setup lang="ts">
-	import {ref} from 'vue';
-import {InstagramIcon,FacebookIcon,LinkedinIcon,YoutubeIcon}  from 'lucide-vue-next';
+import { ref } from 'vue'
+import { InstagramIcon, FacebookIcon, LinkedinIcon, YoutubeIcon } from 'lucide-vue-next'
 import { tiles, forms } from '@/data/'
-import DynamicForm from '@/components/DynamicForm.vue';
-import Tiles from '@/components/Tiles.vue';
-import {Label} from '@/components/ui/label';
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle, } from '@/components/ui/card'
-import {Input} from '@/components/ui/input';
-const selectedTab=ref(tiles[5]);
-const selected=ref(false);
-const form = ref<Record<string,string>>({});
-const submitted = ref(false);
+import DynamicForm from '@/components/DynamicForm.vue'
+import { Card, CardContent, CardHeader } from '@/components/ui/card'
+
+const selectedTab = ref(tiles[5])
+const selected = ref(false)
+
+const openTile = (tile: (typeof tiles)[number]) => {
+	selectedTab.value = tile
+	selected.value = true
+}
 
 
 </script>
@@ -23,7 +24,7 @@ const submitted = ref(false);
 			<section class="yc:max-w-6xl yc:mx-auto">
 				<div class="yc:grid yc:grid-cols-3 yc:gap-4">
 					<template v-for="tile in tiles">
-						<div v-if="typeof tile.link == 'undefined'" @click="selectedTab=tile;selected=true" class="yc:flex yc:flex-col yc:justify-start yc:items-center">
+						<div v-if="typeof tile.link == 'undefined'" role="button" tabindex="0" :aria-label="tile.label + ': ' + tile.cta" @click="openTile(tile)" @keydown.enter.prevent="openTile(tile)" @keydown.space.prevent="openTile(tile)" class="yc:flex yc:flex-col yc:justify-start yc:items-center yc:cursor-pointer yc:rounded-lg yc:focus-visible:outline-2 yc:focus-visible:outline-offset-4 yc:focus-visible:outline-red-600">
 							<div>
 								<img :src="'/wp-content/plugins/contact-us/'+tile.icon" :alt="tile.label" class="yc:object-contain m-3" />
 							</div>
@@ -42,11 +43,11 @@ const submitted = ref(false);
 					</template>
 				</div>
 			</section>
-			<section name="contactinfo yc:mt-4">
+			<section class="yc:mt-4">
 				<div class="yc:flex  yc:w-full yc:justify-center yc:mt-10 yc:p-5">
 					<div class="yc:grid yc:grid-cols-2 gap-4">
 						<div>
-							<div class="yc:font-semibold">Adresss:</div>
+							<div class="yc:font-semibold">Address:</div>
 						</div>
 						<div class="yc:ml-3">
 							<address>
@@ -67,13 +68,13 @@ const submitted = ref(false);
 						</div>
 						<div class="yc:ml-3">
 							416-532-5250
-							<div className="yc:mt-2 yc:flex yc:justify-start yc:space-x-2">
+							<div class="yc:mt-2 yc:flex yc:justify-start yc:space-x-2">
 								  <a
 									      href="https://www.facebook.com/yummycateringcanada"
 									          target="_blank"
 										      rel="noopener noreferrer"
 										        >
-											    <FacebookIcon className="yc:text-red-600" />
+											    <FacebookIcon class="yc:text-red-600" />
 											      </a>
 
 									    <a
@@ -81,7 +82,7 @@ const submitted = ref(false);
 											    target="_blank"
 											        rel="noopener noreferrer"
 												  >
-												      <LinkedinIcon className="yc:text-red-600" />
+												      <LinkedinIcon class="yc:text-red-600" />
 												        </a>
 
 										      <a
@@ -89,7 +90,7 @@ const submitted = ref(false);
 												      target="_blank"
 												          rel="noopener noreferrer"
 													    >
-													        <InstagramIcon className="yc:text-red-600" />
+													        <InstagramIcon class="yc:text-red-600" />
 														  </a>
 
 											        <a
@@ -97,7 +98,7 @@ const submitted = ref(false);
 														        target="_blank"
 															    rel="noopener noreferrer"
 															      >
-															          <YoutubeIcon className="yc:text-red-600" />
+															          <YoutubeIcon class="yc:text-red-600" />
 																    </a>
 							</div>
 							<div class="yc:mt-2 "><a href="mailto:info@yummycatering.ca" target="_new">info@yummycatering.ca</a></div>
@@ -121,7 +122,7 @@ const submitted = ref(false);
 						<h2 class="yc:text-2xl yc:font-semibold yc:text-slate-800 yc:mb-2">{{selectedTab!.label}}</h2>
 						<p class="yc:text-slate-500 yc:mb-6">{{selectedTab!.desc}}</p>
 					</div>
-					<div class="yc:inline-block yc:px-6 yc:py-3 yc:bg-red-500 text-sm yc:text-white yc:font-semibold yc:rounded-lg yc:shadow-md yc:hover:bg-red-600 yc:hover:scale-105 yc:transform yc:transition yc:duration-200 yc:cursor-pointer yc:text-center" @click.prevent="selected=false">Back</div>
+					<div class="yc:inline-block yc:px-6 yc:py-3 yc:bg-red-500 text-sm yc:text-white yc:font-semibold yc:rounded-lg yc:shadow-md yc:hover:bg-red-600 yc:hover:scale-105 yc:transform yc:transition yc:duration-200 yc:cursor-pointer yc:text-center" role="button" tabindex="0" @click.prevent="selected=false" @keydown.enter.prevent="selected=false" @keydown.space.prevent="selected=false">Back</div>
 				</div>
 				</CardHeader>
 				<CardContent>

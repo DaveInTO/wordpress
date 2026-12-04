@@ -2,7 +2,7 @@ import type { Tile, FormDefinition } from '@/types'
 export  const tiles = [
 	{ id: 'schools', label: 'Childcare & Schools', desc: 'Snacktastic menus, allergy-smart systems, right-on-time deliveries.', cta: 'Get a Quote', icon: '/assets/gfx/ym-childcare.png' },
 	{ id: 'camps', label: 'Camps & Programs', desc: 'Summer fuel that survives buses, sun, and schedule chaos.', cta: 'Plan My Season', icon: '/assets/gfx/ym-camps.png' },
-	{ id: 'rfp', label: 'Facilities / RFPs', desc: 'Specs, site tours, compliance docs—served hot.', cta: ' RFP / Tour', icon: '/assets/gfx/ym-facilities.png' },
+	{ id: 'rfp', label: 'Facilities / RFPs', desc: 'Specs, site tours, compliance docs—served hot.', cta: 'RFP / Tour', icon: '/assets/gfx/ym-facilities.png' },
 	{ id: 'careers', label: 'Careers', desc: 'Make food little humans love.', cta: 'Open Roles', icon: '/assets/gfx/ym-careers.png',"link":"/careers" },
 	{ id: 'vendors', label: 'Media / Vendors', desc: 'Press, partnerships, and procurement.', cta: 'Contact Us', icon: '/assets/gfx/ym-media.png' },
 	{ id: 'general', label: 'General', desc: 'Not sure yet? We’ll point you right.', cta: 'Other', icon: '/assets/gfx/ym-general.png' },
@@ -206,6 +206,8 @@ export const forms: Record<string, FormDefinition> = {
 			{
 				name: 'tourTasting',
 				label: 'Tour and Tasting',
+				labelHidden: true, // the section heading above already says it
+				// NOTE: php/contact-us.php flags the email when this answer starts with "Yes"
 				fieldtype: 'radio',
 				options: [
 					{ label: 'Yes, please contact me to arrange a tour and tasting.', value: 'yes' },
@@ -245,7 +247,7 @@ export const forms: Record<string, FormDefinition> = {
 				label: 'Phone',
 				required: true,
 				placeholder: '(555) 123-4567',
-				fieldtype: 'text',
+				fieldtype: 'tel',
 				autocomplete: 'tel',
 			},
 			{
@@ -271,13 +273,11 @@ export const forms: Record<string, FormDefinition> = {
 			{
 				name: 'preferredStartDate',
 				label: 'Preferred Start Date',
-				placeholder: 'e.g. July 15–20, 2025',
 				fieldtype: 'date',
 			},
 			{
 				name: 'preferredEndDate',
 				label: 'Preferred End Date',
-				placeholder: 'e.g. July 15–20, 2025',
 				fieldtype: 'date',
 			},
 			{
@@ -321,7 +321,7 @@ export const forms: Record<string, FormDefinition> = {
 			{
 				name: 'phone',
 				label: 'Phone',
-				fieldtype: 'text',
+				fieldtype: 'tel',
 				required: true,
 				placeholder: '(555) 123-4567',
 			},
@@ -390,7 +390,7 @@ export const forms: Record<string, FormDefinition> = {
 			{
 				name: 'phone',
 				label: 'Phone',
-				fieldtype: 'text',
+				fieldtype: 'tel',
 				required: true,
 				placeholder: '(555) 123-4567',
 			},

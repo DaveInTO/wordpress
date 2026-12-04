@@ -2,7 +2,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const btn = document.getElementById('enable-push-btn');
     const status = document.getElementById('push-status');
 
-    if (!btn || !YUMMY_PUSH?.vapidPublic) return;
+    if (!btn || typeof YUMMY_PUSH === 'undefined' || !YUMMY_PUSH.vapidPublic) return;
 
     let isSubscribed = false;
     let registration = null;
@@ -56,7 +56,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
 
             const res = await fetch(
-                YUMMY_PUSH.ajaxUrl + '?action=save_push_subscription',
+                YUMMY_PUSH.ajaxUrl + '?action=save_push_subscription&nonce=' + encodeURIComponent(YUMMY_PUSH.nonce),
                 {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -79,31 +79,3 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 });
-async function subscribeToPush() {
-  if (!('serviceWorker' in navigator)) return;
-  if (!window.YUMMY_PUSH) return; // make sure localized data exists
-
-  try {
-    const reg = await navigator.serviceWorker.register(
-      '/wp-content/plugins/yummy-contact/assets/sw.js'
-    );
-
-    const sub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(YUMMY_PUSH.vapidPublic)
-    });
-
-    await fetch(`${YUMMY_PUSH.ajaxUrl}?action=save_push_subscription`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(sub)
-    });
-
-    console.log('Push subscription successful');
-    document.getElementById('push-status').innerText = 'Push Enabled ✅';
-  } catch (err) {
-    console.error('Push subscription failed:', err);
-    document.getElementById('push-status').innerText = 'Push subscription failed';
-  }
-}
-
