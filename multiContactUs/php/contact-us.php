@@ -126,6 +126,40 @@ add_action('rest_api_init', function() {
 	]);
 });
 
+/**
+ * Guzzle handler stack for web push. web-push only understands Guzzle request exceptions; any other
+ * Throwable (a PHP Error inside the HTTP layer) makes it die with a confusing TypeError that hides the
+ * real cause. Wrap those as ConnectException so the true message reaches the log and the alert email.
+ */
+function yummy_contact_push_handler() {
+	$stack = \GuzzleHttp\HandlerStack::create();
+	$stack->push(function (callable $handler) {
+		return function ($request, array $options) use ($handler) {
+			try {
+				$promise = $handler($request, $options);
+			} catch (\Throwable $e) {
+				return \GuzzleHttp\Promise\Create::rejectionFor(yummy_contact_wrap_push_error($e, $request));
+			}
+			return $promise->then(null, function ($reason) use ($request) {
+				if ($reason instanceof \Throwable && !($reason instanceof \GuzzleHttp\Exception\RequestException)) {
+					$reason = yummy_contact_wrap_push_error($reason, $request);
+				}
+				return \GuzzleHttp\Promise\Create::rejectionFor($reason);
+			});
+		};
+	}, 'yummy_wrap_errors');
+	return $stack;
+}
+
+function yummy_contact_wrap_push_error(\Throwable $e, $request) {
+	if ($e instanceof \GuzzleHttp\Exception\RequestException) return $e;
+	return new \GuzzleHttp\Exception\ConnectException(
+		get_class($e) . ': ' . $e->getMessage() . ' (' . basename($e->getFile()) . ':' . $e->getLine() . ')',
+		$request,
+		$e
+	);
+}
+
 function yummy_send_web_push($title, $body, $url = '') {
 	global $wpdb;
 
@@ -145,7 +179,7 @@ function yummy_send_web_push($title, $body, $url = '') {
 			'publicKey' => $public,
 			'privateKey' => $private,
 		]
-	]);
+	], [], 30, ['handler' => yummy_contact_push_handler()]);
 
 	foreach ($subs as $sub) {
 		$webPush->queueNotification(
@@ -165,12 +199,17 @@ function yummy_send_web_push($title, $body, $url = '') {
 			// Gone (404/410): stop retrying dead devices on every submission
 			$wpdb->delete($table, ['endpoint' => $report->getEndpoint()], ['%s']);
 		} else {
-			error_log('Yummy contact: push failed: ' . $report->getReason());
+			yummy_contact_alert_failure('Web push', (string) $report->getReason());
 		}
 	}
 }
 
-/** Log a notification failure and email the admin about it at most once per 6 hours. */
+/** Failure alerts go to the developer, not the client's inbox. Empty = no alert email (log only). */
+function yummy_contact_alert_email() {
+	return get_option('yummy_contact_alert_email', 'daveminogue@yahoo.com');
+}
+
+/** Log a notification failure and email the developer about it at most once per 6 hours. */
 function yummy_contact_alert_failure($what, $detail) {
 	error_log("Yummy contact: $what failed: $detail");
 
@@ -178,8 +217,11 @@ function yummy_contact_alert_failure($what, $detail) {
 	if (get_transient($key)) return;
 	set_transient($key, 1, 6 * HOUR_IN_SECONDS);
 
+	$to = yummy_contact_alert_email();
+	if (!$to) return;
+
 	wp_mail(
-		yummy_contact_notification_email(),
+		$to,
 		"Yummy contact: $what notifications are failing",
 		"The contact form is still emailing inquiries, but $what notifications failed:\n\n$detail\n\n"
 		. "You will not be alerted again about this for 6 hours."
