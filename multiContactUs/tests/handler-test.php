@@ -195,13 +195,14 @@ check('empty copy setting -> only the admin email', count($GLOBALS['t']['mail'])
 
 echo "developer test mode\n";
 reset_state();
+$GLOBALS['t']['options']['yummy_contact_phone'] = '15550001111'; // client's phone
 $r = yummy_contact_handle_form(new Req(payload(['message' => 'hello #Dave-Test please ignore'])));
 run_shutdown();
 $m = $GLOBALS['t']['mail'];
 check('test token -> success', is_array($r) && $r['success'] === true);
 check('test token -> exactly one email, to the developer only', count($m) === 1 && $m[0]['to'] === 'daveminogue@yahoo.com');
 check('test email subject is marked [TEST]', strpos($m[0]['subject'], '[TEST]') === 0);
-check('test token -> no SMS sent', count(\Aws\Sns\SnsClient::$published) === 0);
+check('test token -> SMS goes only to the developer phone', count(\Aws\Sns\SnsClient::$published) === 1 && strpos(json_encode(\Aws\Sns\SnsClient::$published[0]), '+16474007782') !== false && strpos(json_encode(\Aws\Sns\SnsClient::$published[0]), '5550001111') === false);
 reset_state();
 yummy_contact_handle_form(new Req(payload(['message' => 'normal inquiry'])));
 check('no token -> goes to the normal admin address', $GLOBALS['t']['mail'][0]['to'] === 'admin@yummycatering.ca');

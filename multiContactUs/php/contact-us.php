@@ -206,13 +206,19 @@ function yummy_send_web_push($title, $body, $url = '') {
 
 /**
  * Developer test mode: a submission with this text in any field is emailed only to the developer
- * (yummy_contact_alert_email) with "[TEST]" in the subject, and skips the copy, push and SMS, so the
- * client's inbox and phone are not disturbed. Override with the YUMMY_TEST_TOKEN constant or the
+ * (yummy_contact_alert_email) with "[TEST]" in the subject. The extra copy and web push are skipped and the
+ * SMS goes to yummy_contact_test_phone, so the client's inbox and phone are not disturbed. Override with the YUMMY_TEST_TOKEN constant or the
  * yummy_contact_test_token option; an empty value turns test mode off.
  */
 function yummy_contact_test_token() {
 	if (defined('YUMMY_TEST_TOKEN')) return (string) YUMMY_TEST_TOKEN;
 	return (string) get_option('yummy_contact_test_token', '#dave-test');
+}
+
+/** Phone that gets the SMS in test mode (digits; a bare 10-digit number is treated as North American). */
+function yummy_contact_test_phone() {
+	$digits = preg_replace('/\D/', '', (string) get_option('yummy_contact_test_phone', '6474007782'));
+	return strlen($digits) === 10 ? '1' . $digits : $digits;
 }
 
 function yummy_contact_contains_token($value, $token) {
@@ -250,11 +256,11 @@ function yummy_contact_alert_failure($what, $detail) {
 }
 
 /** Best-effort extras (web push + SMS). Runs after the visitor already has their response. */
-function yummy_contact_notify($formType, $email, $admin_phone) {
+function yummy_contact_notify($formType, $email, $admin_phone, $push = true) {
 	$headline = "{$formType} Form Submission from {$email}";
 
 	try {
-		yummy_send_web_push($headline, 'A new contact form submission was received', admin_url('admin.php'));
+		if ($push) yummy_send_web_push($headline, 'A new contact form submission was received', admin_url('admin.php'));
 	} catch (\Throwable $e) {
 		yummy_contact_alert_failure('Web push', $e->getMessage());
 	}
@@ -458,7 +464,8 @@ function yummy_contact_handle_form($request) {
 	$is_test = $test_token !== '' && $test_to && is_email($test_to) && yummy_contact_contains_token($clean, $test_token);
 	if ($is_test) {
 		$admin_email = $test_to;
-		$admin_phone = '';
+		// SMS goes to the developer's phone only; the client's phone stays quiet
+		$admin_phone = yummy_contact_test_phone();
 		$subject = '[TEST] ' . $subject;
 	}
 
@@ -532,14 +539,12 @@ function yummy_contact_handle_form($request) {
 
 	// Push + SMS are best-effort extras: run them after the response has gone out so the
 	// visitor never waits on (or sees errors from) third-party services.
-	if ($is_test) {
-		return rest_ensure_response(['success' => true]);
-	}
-	add_action('shutdown', function () use ($formType, $email, $admin_phone) {
+	$push = !$is_test; // push reaches every subscribed device, so not in test mode
+	add_action('shutdown', function () use ($formType, $email, $admin_phone, $push) {
 		if (function_exists('fastcgi_finish_request')) {
 			fastcgi_finish_request();
 		}
-		yummy_contact_notify($formType, $email, $admin_phone);
+		yummy_contact_notify($formType, $email, $admin_phone, $push);
 	}, 100);
 
 	return rest_ensure_response(['success' => true]);
