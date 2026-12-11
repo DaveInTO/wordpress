@@ -1,0 +1,99 @@
+name: Deploy contact plugin
+
+# Runs on every push to main that touches the contact plugin, or by hand (Actions > Run workflow).
+# Tests -> build the front end -> rsync the plugin to the server over SSH -> smoke-test the live endpoint.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'multiContactUs/**'
+      - '.github/workflows/deploy-contact-plugin.yml'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: show what rsync would change, upload nothing'
+        type: boolean
+        default: false
+
+# One deploy at a time; a newer push waits instead of racing an in-flight upload.
+concurrency:
+  group: deploy-contact-plugin
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+      - name: PHP handler tests
+        working-directory: multiContactUs
+        run: php tests/handler-test.php
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      PLUGIN_PATH: ${{ vars.DEPLOY_PLUGIN_PATH || '/var/www/wordpress/wp-content/plugins/contact-us' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: multiContactUs/js/package-lock.json
+
+      - name: Assemble the plugin
+        run: |
+          set -euo pipefail
+          mkdir -p build/plugin
+          # php/ is the plugin root. vendor/ stays on the server (composer is not run in CI).
+          rsync -a --exclude 'vendor/' multiContactUs/php/ build/plugin/
+          cd multiContactUs/js
+          npm ci
+          CONTACT_US_OUT_DIR="$GITHUB_WORKSPACE/build/plugin/assets" npx vite build
+          test -s "$GITHUB_WORKSPACE/build/plugin/assets/index.js"
+
+      - name: Set up SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Upload to the server
+        env:
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          DRY=""
+          if [ "$DRY_RUN" = "true" ]; then DRY="--dry-run"; fi
+          # No --delete: the server's vendor/ and anything WordPress or you added there is left alone.
+          rsync -rltvz $DRY --itemize-changes \
+            -e "ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes" \
+            build/plugin/ \
+            "${DEPLOY_USER}@${DEPLOY_HOST}:${PLUGIN_PATH}/"
+
+      - name: Smoke test the live endpoint
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          set -euo pipefail
+          sleep 3
+          # An invalid email must be rejected with 400 by the plugin's handler (proves it loaded and runs).
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+            https://www.yummycatering.ca/wp-json/contact/v1/send \
+            -H 'Content-Type: application/json' -d '{"email":"deploy-check"}')
+          echo "endpoint answered $code"
+          test "$code" = "400"
