@@ -81,7 +81,8 @@ jobs:
           DRY=""
           if [ "$DRY_RUN" = "true" ]; then DRY="--dry-run"; fi
           # No --delete: the server's vendor/ and anything WordPress or you added there is left alone.
-          rsync -rltvz $DRY --itemize-changes \
+          # No -t/-p/-o/-g: the deploy user owns the plugin folder; --checksum uploads only changed files.
+          rsync -rlvz --checksum $DRY --itemize-changes \
             -e "ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes" \
             build/plugin/ \
             "${DEPLOY_USER}@${DEPLOY_HOST}:${PLUGIN_PATH}/"
