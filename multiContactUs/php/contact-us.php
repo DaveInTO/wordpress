@@ -160,6 +160,38 @@ function yummy_contact_wrap_push_error(\Throwable $e, $request) {
 	);
 }
 
+/**
+ * web-push's createRejectedReport() only accepts Guzzle request exceptions. If anything else is thrown
+ * while a notification is sent or its response is processed, it dies with a TypeError that hides the
+ * real error. This subclass accepts any Throwable and turns it into a failed report that carries the
+ * real class, message and location, so the alert email says what actually went wrong. The parameter is
+ * left untyped so it is compatible with every web-push 10.x signature.
+ */
+function yummy_contact_new_web_push(array $auth, array $options = [], $timeout = 30, array $client = []) {
+	if (!class_exists('Yummy_WebPush', false)) {
+		class Yummy_WebPush extends \Minishlink\WebPush\WebPush {
+			protected function createRejectedReport($reason): \Minishlink\WebPush\MessageSentReport {
+				$response = null;
+				$request = null;
+				if ($reason instanceof \GuzzleHttp\Exception\RequestException) {
+					$response = $reason->getResponse();
+				}
+				if (is_object($reason) && method_exists($reason, 'getRequest')) {
+					$request = $reason->getRequest();
+				}
+				if (!$request) {
+					$request = new \GuzzleHttp\Psr7\Request('POST', 'https://web-push.invalid/');
+				}
+				$detail = $reason instanceof \Throwable
+					? get_class($reason) . ': ' . $reason->getMessage() . ' (' . basename($reason->getFile()) . ':' . $reason->getLine() . ')'
+					: 'Unknown web push error: ' . (is_scalar($reason) ? $reason : gettype($reason));
+				return new \Minishlink\WebPush\MessageSentReport($request, $response, false, $detail);
+			}
+		}
+	}
+	return new Yummy_WebPush($auth, $options, $timeout, $client);
+}
+
 function yummy_send_web_push($title, $body, $url = '') {
 	global $wpdb;
 
@@ -173,7 +205,7 @@ function yummy_send_web_push($title, $body, $url = '') {
 	$private = yummy_contact_vapid_private();
 	if (!$public || !$private) return;
 
-	$webPush = new WebPush([
+	$webPush = yummy_contact_new_web_push([
 		'VAPID' => [
 			'subject' => 'mailto:' . yummy_contact_notification_email(),
 			'publicKey' => $public,
